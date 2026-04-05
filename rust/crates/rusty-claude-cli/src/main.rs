@@ -39,7 +39,8 @@ use init::initialize_repo;
 use plugins::{PluginHooks, PluginManager, PluginManagerConfig, PluginRegistry};
 use render::{MarkdownStreamState, Spinner, TerminalRenderer};
 use runtime::{
-    clear_oauth_credentials, format_usd, generate_pkce_pair, generate_state, load_system_prompt,
+    clear_oauth_credentials, format_usd, generate_pkce_pair, generate_state, load_cached_api_key,
+    load_saved_api_key, load_system_prompt, save_api_key, save_cached_api_key,
     parse_oauth_callback_request_target, pricing_for_model, resolve_sandbox_status,
     save_oauth_credentials, ApiClient, ApiRequest, AssistantEvent, CompactionConfig, ConfigLoader,
     ConfigSource, ContentBlock, ConversationMessage, ConversationRuntime, McpServerManager,
@@ -133,6 +134,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .run_turn_with_output(&prompt, output_format)?,
         CliAction::Login => run_login()?,
         CliAction::Logout => run_logout()?,
+        CliAction::SetKey { api_key } => run_set_key(&api_key)?,
         CliAction::Init => run_init()?,
         CliAction::Repl {
             model,
@@ -180,6 +182,9 @@ enum CliAction {
     },
     Login,
     Logout,
+    SetKey {
+        api_key: String,
+    },
     Init,
     Repl {
         model: String,
@@ -363,6 +368,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "system-prompt" => parse_system_prompt_args(&rest[1..]),
         "login" => Ok(CliAction::Login),
         "logout" => Ok(CliAction::Logout),
+        "set-key" => {
+            let api_key = rest[1..].join("").trim().to_string();
+            if api_key.is_empty() {
+                return Err("set-key requires an API key argument".to_string());
+            }
+            Ok(CliAction::SetKey { api_key })
+        }
         "init" => Ok(CliAction::Init),
         "prompt" => {
             let prompt = rest[1..].join(" ");
@@ -798,7 +810,9 @@ fn default_oauth_config() -> OAuthConfig {
             String::from("user:profile"),
             String::from("user:inference"),
             String::from("user:sessions:claude_code"),
+            String::from("org:create_api_key"),
         ],
+        workspace_id: None,
     }
 }
 
@@ -860,25 +874,14 @@ fn run_logout() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_set_key(api_key: &str) -> Result<(), Box<dyn std::error::Error>> {
+    save_api_key(api_key)?;
+    println!("API key saved to credentials file.");
+    Ok(())
+}
+
 fn open_browser(url: &str) -> io::Result<()> {
-    let commands = if cfg!(target_os = "macos") {
-        vec![("open", vec![url])]
-    } else if cfg!(target_os = "windows") {
-        vec![("cmd", vec!["/C", "start", "", url])]
-    } else {
-        vec![("xdg-open", vec![url])]
-    };
-    for (program, args) in commands {
-        match Command::new(program).args(args).spawn() {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no supported browser opener command found",
-    ))
+    open::that(url).map_err(|error| io::Error::new(io::ErrorKind::Other, error))
 }
 
 fn wait_for_oauth_callback(
@@ -4495,9 +4498,43 @@ impl AnthropicRuntimeClient {
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let auth = resolve_cli_auth_source()?;
+        // OAuth bearer tokens must be exchanged for a temporary API key before
+        // making inference calls against api.anthropic.com.
+        let auth = if let AuthSource::BearerToken(ref bearer) = auth {
+            // Reuse a previously exchanged key if available, to avoid creating
+            // a new API key on every process start.
+            let cached = load_cached_api_key().ok().flatten();
+            if let Some(api_key) = cached {
+                env::set_var("ANTHROPIC_API_KEY", &api_key);
+                AuthSource::ApiKey(api_key)
+            } else {
+                let temp_client = AnthropicClient::from_auth(AuthSource::None)
+                    .with_base_url(api::read_base_url());
+                let workspace_id = resolve_cli_oauth_workspace_id();
+                match runtime.block_on(
+                    temp_client.exchange_oauth_token_for_api_key(bearer, workspace_id.as_deref()),
+                ) {
+                    Ok(api_key) => {
+                        if let Err(error) = save_cached_api_key(&api_key) {
+                            eprintln!("warning: could not cache API key: {error}");
+                        }
+                        env::set_var("ANTHROPIC_API_KEY", &api_key);
+                        AuthSource::ApiKey(api_key)
+                    }
+                    Err(error) => {
+                        eprintln!("warning: failed to exchange OAuth token for API key: {error}");
+                        auth
+                    }
+                }
+            }
+        } else {
+            auth
+        };
         Ok(Self {
-            runtime: tokio::runtime::Runtime::new()?,
-            client: AnthropicClient::from_auth(resolve_cli_auth_source()?)
+            runtime,
+            client: AnthropicClient::from_auth(auth)
                 .with_base_url(api::read_base_url())
                 .with_prompt_cache(PromptCache::new(session_id)),
             model,
@@ -4510,7 +4547,19 @@ impl AnthropicRuntimeClient {
     }
 }
 
+/// Returns the configured workspace ID for OAuth API key creation, if any.
+/// Reads from the runtime config's oauth.workspaceId field.
+fn resolve_cli_oauth_workspace_id() -> Option<String> {
+    let cwd = env::current_dir().ok()?;
+    let config = ConfigLoader::default_for(&cwd).load().ok()?;
+    config.oauth().and_then(|o| o.workspace_id.clone())
+}
+
 fn resolve_cli_auth_source() -> Result<AuthSource, Box<dyn std::error::Error>> {
+    // A key saved via `claw set-key` takes priority over OAuth tokens.
+    if let Ok(Some(api_key)) = load_saved_api_key() {
+        return Ok(AuthSource::ApiKey(api_key));
+    }
     Ok(resolve_startup_auth_source(|| {
         let cwd = env::current_dir().map_err(api::ApiError::from)?;
         let config = ConfigLoader::default_for(&cwd).load().map_err(|error| {

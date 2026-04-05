@@ -73,19 +73,40 @@ Model aliases currently supported by the CLI:
 
 ## Authentication
 
-### API key
+### API key (recommended)
+
+Create an API key in the **Default** workspace at
+`platform.claude.com/settings/api-keys`, then store it with:
+
+```bash
+cd rust
+./target/debug/claw set-key sk-ant-api03-...
+```
+
+The key is saved to `~/.claw/credentials.json` and used automatically on every
+subsequent run. It takes priority over environment variables and OAuth tokens.
+
+Alternatively, export it for the current shell session only:
 
 ```bash
 export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
-### OAuth
+### OAuth login
+
+OAuth stores a session token from `platform.claude.com` and exchanges it for a
+temporary API key at startup. Use this when you do not want to manage a long-lived
+key directly.
 
 ```bash
 cd rust
-./target/debug/claw login
-./target/debug/claw logout
+./target/debug/claw login   # opens browser for platform.claude.com OAuth
+./target/debug/claw logout  # clears stored OAuth token and cached key
 ```
+
+> **Note:** The OAuth exchange targets the "Claude Code" workspace by default.
+> If your credits are in a different workspace, use `set-key` with a key created
+> in that workspace instead.
 
 ## Common operational commands
 

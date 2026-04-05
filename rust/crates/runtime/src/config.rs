@@ -171,6 +171,9 @@ pub struct OAuthConfig {
     pub callback_port: Option<u16>,
     pub manual_redirect_url: Option<String>,
     pub scopes: Vec<String>,
+    /// Workspace ID to target when creating the temporary API key (e.g. "wrkspc_01...").
+    /// If unset the create_api_key endpoint picks the workspace automatically.
+    pub workspace_id: Option<String>,
 }
 
 /// Errors raised while reading or parsing runtime configuration files.
@@ -802,6 +805,7 @@ fn parse_optional_oauth_config(
     let manual_redirect_url =
         optional_string(object, "manualRedirectUrl", context)?.map(str::to_string);
     let scopes = optional_string_array(object, "scopes", context)?.unwrap_or_default();
+    let workspace_id = optional_string(object, "workspaceId", context)?.map(str::to_string);
     Ok(Some(OAuthConfig {
         client_id,
         authorize_url,
@@ -809,6 +813,7 @@ fn parse_optional_oauth_config(
         callback_port,
         manual_redirect_url,
         scopes,
+        workspace_id,
     }))
 }
 

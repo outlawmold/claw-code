@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -295,6 +295,46 @@ pub fn clear_oauth_credentials() -> io::Result<()> {
     let path = credentials_path()?;
     let mut root = read_credentials_root(&path)?;
     root.remove("oauth");
+    root.remove("cachedApiKey");
+    root.remove("apiKey");
+    write_credentials_root(&path, &root)
+}
+
+/// Load a user-configured API key saved via `claw set-key`.
+pub fn load_saved_api_key() -> io::Result<Option<String>> {
+    let path = credentials_path()?;
+    let root = read_credentials_root(&path)?;
+    Ok(root
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .map(str::to_string))
+}
+
+/// Save a user-provided API key to the credentials file.
+pub fn save_api_key(api_key: &str) -> io::Result<()> {
+    let path = credentials_path()?;
+    let mut root = read_credentials_root(&path)?;
+    root.insert("apiKey".to_string(), Value::String(api_key.to_string()));
+    // Clear any cached OAuth exchange key — the explicit key takes precedence.
+    root.remove("cachedApiKey");
+    write_credentials_root(&path, &root)
+}
+
+/// Load a previously exchanged API key from the credentials file.
+pub fn load_cached_api_key() -> io::Result<Option<String>> {
+    let path = credentials_path()?;
+    let root = read_credentials_root(&path)?;
+    Ok(root
+        .get("cachedApiKey")
+        .and_then(|v| v.as_str())
+        .map(str::to_string))
+}
+
+/// Persist an exchanged API key so it can be reused across process restarts.
+pub fn save_cached_api_key(api_key: &str) -> io::Result<()> {
+    let path = credentials_path()?;
+    let mut root = read_credentials_root(&path)?;
+    root.insert("cachedApiKey".to_string(), Value::String(api_key.to_string()));
     write_credentials_root(&path, &root)
 }
 
@@ -326,7 +366,8 @@ pub fn parse_oauth_callback_query(query: &str) -> Result<OAuthCallbackParams, St
 
 fn generate_random_token(bytes: usize) -> io::Result<String> {
     let mut buffer = vec![0_u8; bytes];
-    File::open("/dev/urandom")?.read_exact(&mut buffer)?;
+    getrandom::getrandom(&mut buffer)
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
     Ok(base64url_encode(&buffer))
 }
 
@@ -335,6 +376,7 @@ fn credentials_home_dir() -> io::Result<PathBuf> {
         return Ok(PathBuf::from(path));
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
     Ok(PathBuf::from(home).join(".claw"))
 }

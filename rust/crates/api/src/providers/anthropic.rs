@@ -94,6 +94,12 @@ impl AuthSource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OAuthTokenSet {
     pub access_token: String,
@@ -372,6 +378,54 @@ impl AnthropicClient {
             .json::<OAuthTokenSet>()
             .await
             .map_err(ApiError::from)
+    }
+
+    /// List workspaces visible to the given OAuth bearer token.
+    pub async fn list_workspaces(&self, bearer_token: &str) -> Result<Vec<Workspace>, ApiError> {
+        let url = format!("{}/v1/workspaces", self.base_url.trim_end_matches('/'));
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(bearer_token)
+            .header("anthropic-version", "2023-06-01")
+            .send()
+            .await
+            .map_err(ApiError::from)?;
+        let response = expect_success(response).await?;
+        let body: serde_json::Value = response.json().await.map_err(ApiError::from)?;
+        let workspaces = body["data"]
+            .as_array()
+            .ok_or_else(|| ApiError::Auth("workspaces response missing data array".into()))?
+            .iter()
+            .filter_map(|w| {
+                Some(Workspace {
+                    id: w["id"].as_str()?.to_owned(),
+                    name: w["name"].as_str()?.to_owned(),
+                })
+            })
+            .collect();
+        Ok(workspaces)
+    }
+
+    /// Exchange a claude.ai / platform.claude.com OAuth bearer token for a temporary API key.
+    /// If `workspace_id` is provided, the key will be created in that workspace.
+    pub async fn exchange_oauth_token_for_api_key(
+        &self,
+        bearer_token: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<String, ApiError> {
+        let url = "https://api.anthropic.com/api/oauth/claude_cli/create_api_key";
+        let mut request = self.http.post(url).bearer_auth(bearer_token);
+        if let Some(id) = workspace_id {
+            request = request.json(&serde_json::json!({ "workspace_id": id }));
+        }
+        let response = request.send().await.map_err(ApiError::from)?;
+        let response = expect_success(response).await?;
+        let body: serde_json::Value = response.json().await.map_err(ApiError::from)?;
+        body["raw_key"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| ApiError::Auth(format!("create_api_key response missing raw_key field: {body}")))
     }
 
     pub async fn refresh_oauth_token(
